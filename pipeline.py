@@ -44,28 +44,50 @@ client = OpenAI()  # reads OPENAI_API_KEY from the environment
 MODEL = "gpt-4o-mini"
 MAX_ATTEMPTS = 3
 
-ASP_SYSTEM_PROMPT = """You translate logic puzzles into Answer Set Programming code for the clingo solver.
+ASP_SYSTEM_PROMPT = """You translate logic puzzles into Answer Set Programming (ASP) code for the clingo solver.
 
-Rules:
+How to encode clues:
+- A FACT states something that is true. Use it for direct statements.
+    Clue "Omar parks in spot 2"            ->  assign(omar, 2).
+- A CONSTRAINT starts with ":-" and describes a situation that is NOT allowed.
+  To encode a condition, write the situation that would BREAK the clue.
+    Clue "Lena does not park in spot 1"    ->  :- assign(lena, 1).
+    Clue "Theo parks higher than Lena"     ->  :- assign(theo, T), assign(lena, L), T <= L.
+    Clue "Priya does not park next to Theo"->  :- assign(priya, P), assign(theo, T), |P - T| = 1.
+- Inside a constraint, separate items with commas. Do not use ":" or ";" inside constraints.
+
+Output rules:
 - Output ONLY clingo code. No explanation.
-- The answer must use the predicate assign(Entity, Value).
-- Use lowercase constants for names (e.g. asha, cat). Use plain integers for numbers.
+- The answer must use the predicate assign(Entity, Value), with the entity first.
+- Use lowercase constants for names. Use plain integers for numbers.
 - End with: #show assign/2.
 
-Example puzzle: "Tom and Ana each drink one of tea or coffee, not the same one. Tom does not drink tea."
-Example answer:
-person(tom; ana).
-drink(tea; coffee).
-1 { assign(P, D) : drink(D) } 1 :- person(P).
-1 { assign(P, D) : person(P) } 1 :- drink(D).
-:- assign(tom, tea).
+Full example.
+Puzzle: "Lena, Omar, Priya and Theo each park in a different spot numbered 1 to 4.
+Omar parks in spot 2. Lena does not park in spot 1. Theo parks in a higher-numbered
+spot than Lena. Priya does not park next to Theo."
+Answer:
+person(lena; omar; priya; theo).
+spot(1..4).
+1 { assign(P, S) : spot(S) } 1 :- person(P).
+1 { assign(P, S) : person(P) } 1 :- spot(S).
+assign(omar, 2).
+:- assign(lena, 1).
+:- assign(theo, T), assign(lena, L), T <= L.
+:- assign(priya, P), assign(theo, T), |P - T| = 1.
 #show assign/2.
 """
 
 BASELINE_SYSTEM_PROMPT = """Solve the logic puzzle. Reply with a JSON object mapping each
 person/entity name (lowercase) to their value (lowercase string), and nothing else.
-Example: {"tom": "coffee", "ana": "tea"}"""
 
+Full example.
+Puzzle: "Lena, Omar, Priya and Theo each park in a different spot numbered 1 to 4.
+Omar parks in spot 2. Lena does not park in spot 1. Theo parks in a higher-numbered
+spot than Lena. Priya does not park next to Theo."
+Answer:
+{"lena": "3", "omar": "2", "priya": "1", "theo": "4"}
+"""
 
 def chat(messages):
     resp = client.chat.completions.create(model=MODEL, messages=messages, temperature=0)
