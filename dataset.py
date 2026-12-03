@@ -33,11 +33,12 @@ def _object_count(context):
     return None
 
 
-def load_puzzles(path="data/logical_deduction_dev.json", per_size=5):
+def load_puzzles(path="data/logical_deduction_dev.json", per_size=5, objects=None):
     """
     Returns puzzles grouped fairly across difficulty levels.
     per_size: how many puzzles of each size (3, 5, 7 objects) to take.
-              Use 0 to take all 300.
+              Use 0 to take all of them.
+    objects:  only keep puzzles with this many objects (3, 5 or 7). None = all sizes.
     """
     with open(path, encoding="utf-8") as f:
         data = json.load(f)
@@ -46,7 +47,7 @@ def load_puzzles(path="data/logical_deduction_dev.json", per_size=5):
     puzzles = []
     for item in data:
         n = _object_count(item["context"])
-        if n is None or (per_size and taken[n] >= per_size):
+        if n is None or (objects and n != objects) or (per_size and taken[n] >= per_size):
             continue
         taken[n] += 1
         puzzles.append({
