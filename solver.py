@@ -62,6 +62,36 @@ def solve(program, max_models=0):
     return {"status": "ok" if models else "unsat", "models": models, "messages": messages}
 
 
+def solve_cautious(program):
+    """
+    Run clingo in "cautious" mode: return only the atoms that are true in EVERY
+    answer set.
+
+    Why? A puzzle might allow several orderings, but if all of them agree on
+    which option is true, the question is still answered. Cautious reasoning
+    gives us exactly the conclusions that are guaranteed.
+
+    Returns a dict with status ("ok", "unsat", "error"), atoms, and messages.
+    """
+    messages = []
+
+    def logger(code, msg):
+        messages.append(msg.strip())
+
+    ctl = clingo.Control(["--enum-mode=cautious", "0"], logger=logger)
+    last = []  # in cautious mode each new model is smaller; the last one is the answer
+
+    try:
+        ctl.add("base", [], program)
+        ctl.ground([("base", [])])
+        result = ctl.solve(on_model=lambda m: last.__setitem__(slice(None), [str(s) for s in m.symbols(shown=True)]))
+    except RuntimeError:
+        return {"status": "error", "atoms": [], "messages": messages}
+
+    status = "ok" if result.satisfiable else "unsat"
+    return {"status": status, "atoms": sorted(last), "messages": messages}
+
+
 def atoms_to_answer(atoms):
     """Turn ["assign(asha,dog)", ...] into {"asha": "dog", ...}."""
     answer = {}

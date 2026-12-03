@@ -1,93 +1,138 @@
 """
 pipeline.py
 
-Concept: an LLM + solver agent with a self-correction loop, compared against
-the LLM answering on its own.
+Concept: compare three ways of answering logic puzzles on the LogicalDeduction
+benchmark.
 
-Two approaches per puzzle:
-  Baseline:      LLM reads the puzzle and answers directly (JSON).
-  Neurosymbolic: LLM translates the puzzle into ASP -> clingo solves it.
-                 If clingo reports a problem, the feedback goes back to the
-                 LLM and it tries again (up to MAX_ATTEMPTS).
+  1. LLM, answer only:      the model replies with the option letter directly.
+  2. LLM, chain-of-thought: the model reasons step by step, then answers.
+                            This is the strongest "LLM on its own" baseline.
+  3. LLM + clingo:          the model translates the puzzle AND every option
+                            into ASP. clingo works out which option must be
+                            true. On problems, solver feedback goes back to the
+                            model (up to MAX_ATTEMPTS).
 
-The retry loop only ever sees SOLVER feedback, never the correct answer.
-Three kinds of feedback:
-  error:  syntax or grounding error  -> "here is clingo's error message"
-  unsat:  no solution exists         -> "your constraints contradict each other"
-  many:   more than one solution     -> "a constraint is missing"
-            (fair because every puzzle asks for a single answer)
+All three get the SAME worked example (taken from the train split), so the only
+difference is how the answer is produced.
 
-Note what the loop CANNOT catch: a translation that is valid, has exactly one
-solution, but encodes the wrong rule. That is why we score against the true
-answer at the end, and why failure analysis matters.
+How the solver picks the answer
+  The program defines option(a), option(b), ... as consequences of the
+  ordering. clingo runs in cautious mode: it returns the options that are true
+  in EVERY valid ordering. Exactly one such option means the puzzle is solved.
+
+Feedback cases (neutral: they describe the symptom, they do not guess the cause)
+  error:        clingo's error message, plus a hint for "unsafe variables"
+  unsat:        no ordering satisfies the rules
+  undetermined: valid orderings disagree on the answer
+  multiple:     more than one option is true
 
 Likely interview questions
-  1. How do you design an agent's feedback loop? What signals does it get?
-  2. How do you stop a retry loop from running forever or getting stuck?
-  3. Why temperature 0 here?
-  4. How would you evaluate this system fairly against a baseline?
-  5. What failure would worry you most in production, and how would you detect it?
+  1. Why is chain-of-thought a fairer baseline than answer-only?
+  2. Why should feedback describe symptoms rather than guess causes?
+  3. What does cautious reasoning give you that "take the first answer set" does not?
+  4. How do you keep an evaluation fair when one method gets retries and the others do not?
 """
 
-import json
+import argparse
+import os
 import re
+from collections import defaultdict
 
-from openai import OpenAI
-
-from puzzles import PUZZLES
-from solver import atoms_to_answer, solve
 from dotenv import load_dotenv
 
-
 load_dotenv()  # loads OPENAI_API_KEY from .env
-client = OpenAI()  # reads OPENAI_API_KEY from the environment
-MODEL = "gpt-4o-mini"
+
+from openai import OpenAI, RateLimitError
+
+from dataset import load_puzzles
+from solver import solve_cautious
+
+# Provider is configured in .env, so switching OpenAI / Groq / Gemini needs no code change.
+client = OpenAI(
+    api_key=os.environ.get("LLM_API_KEY") or os.environ.get("OPENAI_API_KEY"),
+    base_url=os.environ.get("LLM_BASE_URL"),  # None means OpenAI
+    max_retries=8,                            # free tiers rate-limit; wait and retry on 429
+)
+MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
 MAX_ATTEMPTS = 3
 
-ASP_SYSTEM_PROMPT = """You translate logic puzzles into Answer Set Programming (ASP) code for the clingo solver.
+# Worked example from the TRAIN split (logical_deduction_1), never from dev.
+EXAMPLE_PUZZLE = """In an antique car show, there are five vehicles: a hatchback, a bus, a convertible, a tractor, and a minivan. The tractor is older than the bus. The minivan is newer than the bus. The hatchback is the second-newest. The minivan is older than the convertible.
 
-How to encode clues:
-- A FACT states something that is true. Use it for direct statements.
-    Clue "Omar parks in spot 2"            ->  assign(omar, 2).
+Which of the following is true?
+A) The hatchback is the second-oldest.
+B) The bus is the second-oldest.
+C) The convertible is the second-oldest.
+D) The tractor is the second-oldest.
+E) The minivan is the second-oldest."""
+
+EXAMPLE_ASP = """object(hatchback; bus; convertible; tractor; minivan).
+position(1..5).
+1 { pos(O, P) : position(P) } 1 :- object(O).
+1 { pos(O, P) : object(O) } 1 :- position(P).
+% position 1 = oldest, position 5 = newest
+:- pos(tractor, T), pos(bus, B), T >= B.
+:- pos(minivan, M), pos(bus, B), M <= B.
+pos(hatchback, 4).
+:- pos(minivan, M), pos(convertible, C), M >= C.
+option(a) :- pos(hatchback, 2).
+option(b) :- pos(bus, 2).
+option(c) :- pos(convertible, 2).
+option(d) :- pos(tractor, 2).
+option(e) :- pos(minivan, 2).
+#show option/1."""
+
+ASP_SYSTEM_PROMPT = f"""You translate ordering puzzles into Answer Set Programming (ASP) code for the clingo solver.
+
+Encoding:
+- Use pos(Object, Position) with positions 1..N.
+- Position 1 is the start of the natural order: leftmost, first place, oldest, cheapest.
+  Position N is the end: rightmost, last place, newest, most expensive.
+  Write a comment stating which direction you chose.
+- A FACT states something true:  pos(hatchback, 4).
 - A CONSTRAINT starts with ":-" and describes a situation that is NOT allowed.
   To encode a condition, write the situation that would BREAK the clue.
-    Clue "Lena does not park in spot 1"    ->  :- assign(lena, 1).
-    Clue "Theo parks higher than Lena"     ->  :- assign(theo, T), assign(lena, L), T <= L.
-    Clue "Priya does not park next to Theo"->  :- assign(priya, P), assign(theo, T), |P - T| = 1.
+    "X is older than Y" (X before Y)   ->  :- pos(x, A), pos(y, B), A >= B.
 - Inside a constraint, separate items with commas. Do not use ":" or ";" inside constraints.
+- Translate every answer option into a rule: option(a) :- <what option A claims>.
+- Use lowercase constants. Use plain integers for numbers.
+- Output ONLY clingo code, ending with: #show option/1.
 
-Output rules:
-- Output ONLY clingo code. No explanation.
-- The answer must use the predicate assign(Entity, Value), with the entity first.
-- Use lowercase constants for names. Use plain integers for numbers.
-- End with: #show assign/2.
+Example puzzle:
+{EXAMPLE_PUZZLE}
 
-Full example.
-Puzzle: "Lena, Omar, Priya and Theo each park in a different spot numbered 1 to 4.
-Omar parks in spot 2. Lena does not park in spot 1. Theo parks in a higher-numbered
-spot than Lena. Priya does not park next to Theo."
-Answer:
-person(lena; omar; priya; theo).
-spot(1..4).
-1 { assign(P, S) : spot(S) } 1 :- person(P).
-1 { assign(P, S) : person(P) } 1 :- spot(S).
-assign(omar, 2).
-:- assign(lena, 1).
-:- assign(theo, T), assign(lena, L), T <= L.
-:- assign(priya, P), assign(theo, T), |P - T| = 1.
-#show assign/2.
+Example answer:
+{EXAMPLE_ASP}
 """
 
-BASELINE_SYSTEM_PROMPT = """Solve the logic puzzle. Reply with a JSON object mapping each
-person/entity name (lowercase) to their value (lowercase string), and nothing else.
+ANSWER_ONLY_PROMPT = f"""Solve the puzzle. Reply with only the letter of the correct option.
 
-Full example.
-Puzzle: "Lena, Omar, Priya and Theo each park in a different spot numbered 1 to 4.
-Omar parks in spot 2. Lena does not park in spot 1. Theo parks in a higher-numbered
-spot than Lena. Priya does not park next to Theo."
-Answer:
-{"lena": "3", "omar": "2", "priya": "1", "theo": "4"}
-"""
+Example puzzle:
+{EXAMPLE_PUZZLE}
+
+Example answer:
+B"""
+
+COT_PROMPT = f"""Solve the puzzle. Think step by step, then finish with a final line of the form:
+ANSWER: <letter>
+
+Example puzzle:
+{EXAMPLE_PUZZLE}
+
+Example answer:
+The hatchback is the second-newest, so it is in position 4 of 5 (1 = oldest).
+The tractor is older than the bus, the bus is older than the minivan, and the minivan
+is older than the convertible. That is four vehicles in a chain, filling the
+remaining positions 1, 2, 3 and 5 in order: tractor 1, bus 2, minivan 3, convertible 5.
+So the second-oldest is the bus.
+ANSWER: B"""
+
+UNSAFE_HINT = (
+    "Hint: 'unsafe variables' means a variable is used in a comparison but is not "
+    "bound by a positive pos(...) atom in the same rule. Bind every variable with "
+    "pos(...) first, and do not use ':' or ';' inside constraints."
+)
+
 
 def chat(messages):
     resp = client.chat.completions.create(model=MODEL, messages=messages, temperature=0)
@@ -100,19 +145,22 @@ def extract_code(text):
     return match.group(1) if match else text
 
 
-def normalise(answer):
-    return {str(k).strip().lower(): str(v).strip().lower() for k, v in answer.items()}
-
-
-def run_baseline(puzzle):
-    raw = chat([
-        {"role": "system", "content": BASELINE_SYSTEM_PROMPT},
+def run_answer_only(puzzle):
+    reply = chat([
+        {"role": "system", "content": ANSWER_ONLY_PROMPT},
         {"role": "user", "content": puzzle["text"]},
     ])
-    try:
-        return normalise(json.loads(extract_code(raw)))
-    except (json.JSONDecodeError, AttributeError):
-        return {}
+    match = re.search(r"\b([A-G])\b", reply.strip())
+    return match.group(1) if match else None
+
+
+def run_cot(puzzle):
+    reply = chat([
+        {"role": "system", "content": COT_PROMPT},
+        {"role": "user", "content": puzzle["text"]},
+    ])
+    match = re.search(r"ANSWER:\s*\(?([A-G])", reply)
+    return match.group(1) if match else None
 
 
 def run_neurosymbolic(puzzle, verbose=False):
@@ -124,18 +172,29 @@ def run_neurosymbolic(puzzle, verbose=False):
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
         code = extract_code(chat(messages))
-        result = solve(code, max_models=2)  # 2 is enough to detect "not unique"
-        n = len(result["models"])
+        result = solve_cautious(code)
+        options = [a[len("option("):-1].upper() for a in result["atoms"] if a.startswith("option(")]
 
         if result["status"] == "error":
             outcome = "error"
-            feedback = "clingo reported an error:\n" + "\n".join(result["messages"]) + "\nFix the program."
+            feedback = "clingo reported an error:\n" + "\n".join(result["messages"])
+            if any("unsafe" in m for m in result["messages"]):
+                feedback += "\n" + UNSAFE_HINT
+            feedback += "\nFix the program."
         elif result["status"] == "unsat":
             outcome = "unsat"
-            feedback = "The program has no solution, so some constraints contradict the puzzle. Fix the program."
-        elif n > 1:
-            outcome = "many"
-            feedback = "The program has more than one solution, so a constraint from the puzzle is missing. Fix the program."
+            feedback = ("The program has no solution: no ordering satisfies all the rules. "
+                        "Re-check every rule against its clue, including the direction of each comparison. "
+                        "Fix the program.")
+        elif len(options) == 0:
+            outcome = "undetermined"
+            feedback = ("The program allows several orderings that disagree on which option is true. "
+                        "Re-check every rule against its clue: a clue may be missing or encoded incorrectly. "
+                        "Fix the program.")
+        elif len(options) > 1:
+            outcome = "multiple"
+            feedback = (f"Options {', '.join(options)} are all true in the program, but only one should be. "
+                        "Re-check how each option is translated. Fix the program.")
         else:
             outcome = "solved"
 
@@ -144,30 +203,101 @@ def run_neurosymbolic(puzzle, verbose=False):
             print(f"\n--- attempt {attempt}: {outcome} ---\n{code.strip()}")
 
         if outcome == "solved":
-            return normalise(atoms_to_answer(result["models"][0])), history
+            return options[0], history
 
         messages += [
             {"role": "assistant", "content": code},
             {"role": "user", "content": feedback},
         ]
 
-    return {}, history
+    return None, history
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--per-size", type=int, default=5,
+                        help="puzzles per size (3, 5, 7 objects); 0 = all 300")
+    parser.add_argument("--objects", type=int, choices=[3, 5, 7],
+                        help="only run puzzles with this many objects")
+    parser.add_argument("--skip", type=int, default=0,
+                        help="skip the first N selected puzzles (to resume a batch run)")
+    parser.add_argument("--limit", type=int, default=0,
+                        help="run at most N puzzles after skipping; 0 = no limit")
+    parser.add_argument("--verbose", action="store_true", help="print every ASP attempt")
+    args = parser.parse_args()
+
+    puzzles = load_puzzles(per_size=args.per_size, objects=args.objects)
+    puzzles = puzzles[args.skip:]
+    if args.limit:
+        puzzles = puzzles[:args.limit]
+    print(f"Running {len(puzzles)} puzzles with {MODEL} (skip={args.skip})\n")
+
+    methods = ["answer_only", "cot", "llm_clingo"]
+    correct = defaultdict(lambda: defaultdict(int))   # correct[method][n_objects]
+    total = defaultdict(int)                          # total[n_objects]
+    attempts_used = defaultdict(int)                  # attempts_used[k] = puzzles solved/stopped at attempt k
+    final_outcomes = defaultdict(int)
+    failures = []
+    retried = []   # puzzles where the first ASP attempt was not solved
+
+    for i, p in enumerate(puzzles, 1):
+        try:
+            preds = {
+                "answer_only": run_answer_only(p),
+                "cot": run_cot(p),
+            }
+            preds["llm_clingo"], history = run_neurosymbolic(p, verbose=args.verbose)
+        except RateLimitError as e:
+            # Usually the daily token cap. Keep what we have instead of crashing.
+            print(f"\nStopped at puzzle {i}: rate limit not recovering after retries.")
+            print(f"Resume later with: --skip {args.skip + i - 1}")
+            print(f"({str(e)[:200]})")
+            break
+
+        total[p["n_objects"]] += 1
+        for m in methods:
+            correct[m][p["n_objects"]] += preds[m] == p["answer"]
+        attempts_used[len(history)] += 1
+        final_outcomes[history[-1]["outcome"]] += 1
+        if preds["llm_clingo"] != p["answer"]:
+            failures.append((p, preds["llm_clingo"], history))
+        elif len(history) > 1:
+            retried.append((p, history))
+
+        marks = "  ".join(f"{m}={'Y' if preds[m] == p['answer'] else 'n'}" for m in methods)
+        path = " -> ".join(h["outcome"] for h in history)
+        print(f"[{i:>3}/{len(puzzles)}] {p['id']:<24} {p['n_objects']} objects  {marks}  (clingo: {path})")
+
+    if not total:
+        print("No puzzles completed.")
+        return
+
+    sizes = sorted(total)
+    print(f"\n=== Accuracy ({sum(total.values())} puzzles completed) ===")
+    print(f"{'method':<14}" + "".join(f"{str(n) + ' obj':>10}" for n in sizes) + f"{'overall':>10}")
+    for m in methods:
+        row = "".join(f"{correct[m][n] / total[n]:>10.0%}" for n in sizes)
+        overall = sum(correct[m].values()) / sum(total.values())
+        print(f"{m:<14}{row}{overall:>10.0%}")
+
+    print("\n=== LLM + clingo: attempts needed ===")
+    for k in sorted(attempts_used):
+        print(f"  {k} attempt(s): {attempts_used[k]}")
+    print("Final outcomes:", dict(final_outcomes))
+
+    print(f"\n=== LLM + clingo: fixed by the retry loop ({len(retried)}) ===")
+    for p, history in retried:
+        print(f"\n{p['id']}: {' -> '.join(h['outcome'] for h in history)}")
+        for h in history[:-1]:
+            print(f"--- failed attempt {h['attempt']} ({h['outcome']}) ---")
+            print(h["code"].strip())
+
+    print(f"\n=== LLM + clingo failures ({len(failures)}) ===")
+    for p, pred, history in failures:
+        print(f"\n{p['id']}: predicted {pred}, correct {p['answer']}, "
+              f"attempts {' -> '.join(h['outcome'] for h in history)}")
+        print(history[-1]["code"].strip())
 
 
 if __name__ == "__main__":
-    rows = []
-    for p in PUZZLES:
-        print(f"\n=== {p['id']} ({p['difficulty']}) ===")
-        base = run_baseline(p)
-        neuro, history = run_neurosymbolic(p, verbose=True)
-        rows.append((p, base == p["answer"], neuro == p["answer"], len(history), history[-1]["outcome"]))
-        print(f"\nbaseline answer:      {base}")
-        print(f"neurosymbolic answer: {neuro}")
-        print(f"correct answer:       {p['answer']}")
-
-    print("\n=== Results ===")
-    print(f"{'puzzle':<10}{'difficulty':<12}{'LLM only':<10}{'LLM+clingo':<12}{'attempts':<10}last outcome")
-    for p, b_ok, n_ok, attempts, last in rows:
-        print(f"{p['id']:<10}{p['difficulty']:<12}{str(b_ok):<10}{str(n_ok):<12}{attempts:<10}{last}")
-    print(f"\nLLM only:   {sum(r[1] for r in rows)}/{len(rows)} correct")
-    print(f"LLM+clingo: {sum(r[2] for r in rows)}/{len(rows)} correct")
+    main()
