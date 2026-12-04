@@ -25,6 +25,17 @@ Feedback cases (neutral: they describe the symptom, they do not guess the cause)
   unsat:        no ordering satisfies the rules
   undetermined: valid orderings disagree on the answer
   multiple:     more than one option is true
+  truncated:    the reply was empty or cut off (no solver call; ask for the full program)
+
+Cost: every API call reports the tokens it used, including a reasoning model's
+hidden thinking tokens. The summary shows average tokens per puzzle per method,
+because when accuracy is tied, cost is what separates the methods.
+
+Pilot findings that shaped this version (puzzles 100-129, 7 objects):
+  - the worked example only counted options from the start, so a small model
+    translated "second-newest" as position 2 -> new example counts from the end
+  - models wrote Prolog's =< instead of clingo's <= -> operators listed in prompt
+  - empty/cut-off replies were mislabelled "undetermined" -> now "truncated"
 
 Likely interview questions
   1. Why is chain-of-thought a fairer baseline than answer-only?
@@ -56,31 +67,36 @@ client = OpenAI(
 MODEL = os.environ.get("LLM_MODEL", "gpt-4o-mini")
 MAX_ATTEMPTS = 3
 
-# Worked example from the TRAIN split (logical_deduction_1), never from dev.
-EXAMPLE_PUZZLE = """In an antique car show, there are five vehicles: a hatchback, a bus, a convertible, a tractor, and a minivan. The tractor is older than the bus. The minivan is newer than the bus. The hatchback is the second-newest. The minivan is older than the convertible.
+# Worked example from the TRAIN split (logical_deduction_47), never from dev.
+# Chosen so that a clue counts from the START ("second-oldest") and the options
+# count from the END ("second-newest"): the model sees both directions.
+EXAMPLE_PUZZLE = """In an antique car show, there are five vehicles: a convertible, a truck, a bus, a sedan, and a motorcyle. The bus is newer than the truck. The truck is newer than the convertible. The sedan is the second-oldest. The motorcyle is newer than the bus.
 
 Which of the following is true?
-A) The hatchback is the second-oldest.
-B) The bus is the second-oldest.
-C) The convertible is the second-oldest.
-D) The tractor is the second-oldest.
-E) The minivan is the second-oldest."""
+A) The convertible is the second-newest.
+B) The truck is the second-newest.
+C) The bus is the second-newest.
+D) The sedan is the second-newest.
+E) The motorcyle is the second-newest."""
 
-EXAMPLE_ASP = """object(hatchback; bus; convertible; tractor; minivan).
+EXAMPLE_ASP = """object(convertible; truck; bus; sedan; motorcyle).
 position(1..5).
 1 { pos(O, P) : position(P) } 1 :- object(O).
 1 { pos(O, P) : object(O) } 1 :- position(P).
 % position 1 = oldest, position 5 = newest
-:- pos(tractor, T), pos(bus, B), T >= B.
-:- pos(minivan, M), pos(bus, B), M <= B.
-pos(hatchback, 4).
-:- pos(minivan, M), pos(convertible, C), M >= C.
-option(a) :- pos(hatchback, 2).
-option(b) :- pos(bus, 2).
-option(c) :- pos(convertible, 2).
-option(d) :- pos(tractor, 2).
-option(e) :- pos(minivan, 2).
+:- pos(bus, B), pos(truck, T), B <= T.
+:- pos(truck, T), pos(convertible, C), T <= C.
+pos(sedan, 2).
+:- pos(motorcyle, M), pos(bus, B), M <= B.
+% "second-newest" counts from the end: position 5 - 2 + 1 = 4
+option(a) :- pos(convertible, 4).
+option(b) :- pos(truck, 4).
+option(c) :- pos(bus, 4).
+option(d) :- pos(sedan, 4).
+option(e) :- pos(motorcyle, 4).
 #show option/1."""
+
+EXAMPLE_ANSWER = "C"
 
 ASP_SYSTEM_PROMPT = f"""You translate ordering puzzles into Answer Set Programming (ASP) code for the clingo solver.
 
@@ -89,10 +105,13 @@ Encoding:
 - Position 1 is the start of the natural order: leftmost, first place, oldest, cheapest.
   Position N is the end: rightmost, last place, newest, most expensive.
   Write a comment stating which direction you chose.
-- A FACT states something true:  pos(hatchback, 4).
+- Phrases that count from the END (k-th from the right, k-th newest, k-th most expensive,
+  k-th to last) mean position N - k + 1. This applies to clues AND to answer options.
+- A FACT states something true:  pos(sedan, 2).
 - A CONSTRAINT starts with ":-" and describes a situation that is NOT allowed.
   To encode a condition, write the situation that would BREAK the clue.
-    "X is older than Y" (X before Y)   ->  :- pos(x, A), pos(y, B), A >= B.
+    "X is newer than Y" (X after Y)   ->  :- pos(x, A), pos(y, B), A <= B.
+- Comparison operators are <, <=, >, >=, =, != (never =<, that is Prolog, not clingo).
 - Inside a constraint, separate items with commas. Do not use ":" or ";" inside constraints.
 - Translate every answer option into a rule: option(a) :- <what option A claims>.
 - Use lowercase constants. Use plain integers for numbers.
@@ -111,7 +130,7 @@ Example puzzle:
 {EXAMPLE_PUZZLE}
 
 Example answer:
-B"""
+{EXAMPLE_ANSWER}"""
 
 COT_PROMPT = f"""Solve the puzzle. Think step by step, then finish with a final line of the form:
 ANSWER: <letter>
@@ -120,12 +139,12 @@ Example puzzle:
 {EXAMPLE_PUZZLE}
 
 Example answer:
-The hatchback is the second-newest, so it is in position 4 of 5 (1 = oldest).
-The tractor is older than the bus, the bus is older than the minivan, and the minivan
-is older than the convertible. That is four vehicles in a chain, filling the
-remaining positions 1, 2, 3 and 5 in order: tractor 1, bus 2, minivan 3, convertible 5.
-So the second-oldest is the bus.
-ANSWER: B"""
+Use positions 1 (oldest) to 5 (newest). The sedan is the second-oldest, so it is in position 2.
+The convertible is older than the truck, the truck is older than the bus, and the bus is
+older than the motorcyle. That is four vehicles in a chain, filling the remaining
+positions 1, 3, 4 and 5 in order: convertible 1, truck 3, bus 4, motorcyle 5.
+Second-newest counts from the end: position 5 - 2 + 1 = 4, which is the bus.
+ANSWER: {EXAMPLE_ANSWER}"""
 
 UNSAFE_HINT = (
     "Hint: 'unsafe variables' means a variable is used in a comparison but is not "
@@ -133,10 +152,25 @@ UNSAFE_HINT = (
     "pos(...) first, and do not use ':' or ';' inside constraints."
 )
 
+TRUNCATED_FEEDBACK = (
+    "Your previous reply was empty or was cut off before the program was complete. "
+    "Reply with ONLY the complete clingo program, without explanation."
+)
+
 
 def chat(messages):
+    """
+    One API call. Returns (text, truncated, tokens).
+      truncated: the reply was empty or cut off by the output length limit
+                 (reasoning models can spend their whole budget thinking).
+      tokens:    total tokens billed for the call, including hidden reasoning.
+    """
     resp = client.chat.completions.create(model=MODEL, messages=messages, temperature=0)
-    return resp.choices[0].message.content
+    choice = resp.choices[0]
+    text = choice.message.content or ""
+    truncated = choice.finish_reason == "length" or not text.strip()
+    tokens = resp.usage.total_tokens if resp.usage else 0
+    return text, truncated, tokens
 
 
 def extract_code(text):
@@ -146,71 +180,81 @@ def extract_code(text):
 
 
 def run_answer_only(puzzle):
-    reply = chat([
+    reply, truncated, tokens = chat([
         {"role": "system", "content": ANSWER_ONLY_PROMPT},
         {"role": "user", "content": puzzle["text"]},
     ])
     match = re.search(r"\b([A-G])\b", reply.strip())
-    return match.group(1) if match else None
+    return (match.group(1) if match else None), tokens, truncated
 
 
 def run_cot(puzzle):
-    reply = chat([
+    reply, truncated, tokens = chat([
         {"role": "system", "content": COT_PROMPT},
         {"role": "user", "content": puzzle["text"]},
     ])
     match = re.search(r"ANSWER:\s*\(?([A-G])", reply)
-    return match.group(1) if match else None
+    return (match.group(1) if match else None), tokens, truncated
 
 
 def run_neurosymbolic(puzzle, verbose=False):
+    """Returns (predicted letter or None, history, total tokens over all attempts)."""
     messages = [
         {"role": "system", "content": ASP_SYSTEM_PROMPT},
         {"role": "user", "content": puzzle["text"]},
     ]
     history = []
+    total_tokens = 0
 
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        code = extract_code(chat(messages))
-        result = solve_cautious(code)
-        options = [a[len("option("):-1].upper() for a in result["atoms"] if a.startswith("option(")]
+        reply, truncated, tokens = chat(messages)
+        total_tokens += tokens
+        code = extract_code(reply)
+        options = []
 
-        if result["status"] == "error":
-            outcome = "error"
-            feedback = "clingo reported an error:\n" + "\n".join(result["messages"])
-            if any("unsafe" in m for m in result["messages"]):
-                feedback += "\n" + UNSAFE_HINT
-            feedback += "\nFix the program."
-        elif result["status"] == "unsat":
-            outcome = "unsat"
-            feedback = ("The program has no solution: no ordering satisfies all the rules. "
-                        "Re-check every rule against its clue, including the direction of each comparison. "
-                        "Fix the program.")
-        elif len(options) == 0:
-            outcome = "undetermined"
-            feedback = ("The program allows several orderings that disagree on which option is true. "
-                        "Re-check every rule against its clue: a clue may be missing or encoded incorrectly. "
-                        "Fix the program.")
-        elif len(options) > 1:
-            outcome = "multiple"
-            feedback = (f"Options {', '.join(options)} are all true in the program, but only one should be. "
-                        "Re-check how each option is translated. Fix the program.")
+        if truncated:
+            outcome = "truncated"
+            feedback = TRUNCATED_FEEDBACK
         else:
-            outcome = "solved"
+            result = solve_cautious(code)
+            options = [a[len("option("):-1].upper() for a in result["atoms"] if a.startswith("option(")]
 
-        history.append({"attempt": attempt, "outcome": outcome, "code": code})
+            if result["status"] == "error":
+                outcome = "error"
+                feedback = "clingo reported an error:\n" + "\n".join(result["messages"])
+                if any("unsafe" in m for m in result["messages"]):
+                    feedback += "\n" + UNSAFE_HINT
+                feedback += "\nFix the program."
+            elif result["status"] == "unsat":
+                outcome = "unsat"
+                feedback = ("The program has no solution: no ordering satisfies all the rules. "
+                            "Re-check every rule against its clue, including the direction of each comparison. "
+                            "Fix the program.")
+            elif len(options) == 0:
+                outcome = "undetermined"
+                feedback = ("The program allows several orderings that disagree on which option is true. "
+                            "Re-check every rule against its clue: a clue may be missing or encoded incorrectly. "
+                            "Fix the program.")
+            elif len(options) > 1:
+                outcome = "multiple"
+                feedback = (f"Options {', '.join(options)} are all true in the program, but only one should be. "
+                            "Re-check how each option is translated. Fix the program.")
+            else:
+                outcome = "solved"
+
+        history.append({"attempt": attempt, "outcome": outcome, "code": code, "tokens": tokens})
         if verbose:
-            print(f"\n--- attempt {attempt}: {outcome} ---\n{code.strip()}")
+            print(f"\n--- attempt {attempt}: {outcome} ({tokens} tokens) ---\n{code.strip()}")
 
         if outcome == "solved":
-            return options[0], history
+            return options[0], history, total_tokens
 
         messages += [
-            {"role": "assistant", "content": code},
+            {"role": "assistant", "content": code or "(empty reply)"},
             {"role": "user", "content": feedback},
         ]
 
-    return None, history
+    return None, history, total_tokens
 
 
 def main():
@@ -239,20 +283,28 @@ def main():
     final_outcomes = defaultdict(int)
     failures = []
     retried = []   # puzzles where the first ASP attempt was not solved
+    tokens = defaultdict(int)       # tokens[method] summed over puzzles
+    truncations = defaultdict(int)  # truncations[method] = replies cut off or empty
 
     for i, p in enumerate(puzzles, 1):
         try:
-            preds = {
-                "answer_only": run_answer_only(p),
-                "cot": run_cot(p),
-            }
-            preds["llm_clingo"], history = run_neurosymbolic(p, verbose=args.verbose)
+            ao_pred, ao_tokens, ao_trunc = run_answer_only(p)
+            cot_pred, cot_tokens, cot_trunc = run_cot(p)
+            ns_pred, history, ns_tokens = run_neurosymbolic(p, verbose=args.verbose)
         except RateLimitError as e:
             # Usually the daily token cap. Keep what we have instead of crashing.
             print(f"\nStopped at puzzle {i}: rate limit not recovering after retries.")
             print(f"Resume later with: --skip {args.skip + i - 1}")
             print(f"({str(e)[:200]})")
             break
+
+        preds = {"answer_only": ao_pred, "cot": cot_pred, "llm_clingo": ns_pred}
+        tokens["answer_only"] += ao_tokens
+        tokens["cot"] += cot_tokens
+        tokens["llm_clingo"] += ns_tokens
+        truncations["answer_only"] += ao_trunc
+        truncations["cot"] += cot_trunc
+        truncations["llm_clingo"] += sum(h["outcome"] == "truncated" for h in history)
 
         total[p["n_objects"]] += 1
         for m in methods:
@@ -279,6 +331,13 @@ def main():
         row = "".join(f"{correct[m][n] / total[n]:>10.0%}" for n in sizes)
         overall = sum(correct[m].values()) / sum(total.values())
         print(f"{m:<14}{row}{overall:>10.0%}")
+
+    n_done = sum(total.values())
+    print("\n=== Cost ===")
+    print(f"{'method':<14}{'avg tokens/puzzle':>20}{'truncated replies':>20}")
+    for m in methods:
+        print(f"{m:<14}{tokens[m] / n_done:>20,.0f}{truncations[m]:>20}")
+    print("(llm_clingo counts tokens for all attempts; clingo itself costs no tokens)")
 
     print("\n=== LLM + clingo: attempts needed ===")
     for k in sorted(attempts_used):
