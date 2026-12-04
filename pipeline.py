@@ -37,6 +37,12 @@ Pilot findings that shaped this version (puzzles 100-129, 7 objects):
   - models wrote Prolog's =< instead of clingo's <= -> operators listed in prompt
   - empty/cut-off replies were mislabelled "undetermined" -> now "truncated"
 
+v5 (fairness): v4 gave only the clingo pipeline a second chance. With a small
+reasoning model most baseline errors were truncated replies, so part of clingo's
+lead came from the retry, not the solver. Now every method retries a truncated
+reply (up to MAX_ATTEMPTS), and the summary reports accuracy both on the first
+attempt only and with retries, so the two effects can be told apart.
+
 Likely interview questions
   1. Why is chain-of-thought a fairer baseline than answer-only?
   2. Why should feedback describe symptoms rather than guess causes?
@@ -179,22 +185,46 @@ def extract_code(text):
     return match.group(1) if match else text
 
 
-def run_answer_only(puzzle):
-    reply, truncated, tokens = chat([
-        {"role": "system", "content": ANSWER_ONLY_PROMPT},
-        {"role": "user", "content": puzzle["text"]},
-    ])
-    match = re.search(r"\b([A-G])\b", reply.strip())
-    return (match.group(1) if match else None), tokens, truncated
+BASELINE_TRUNCATED_FEEDBACK = {
+    "answer_only": "Your previous reply was empty or was cut off. Reply with only the letter of the correct option.",
+    "cot": ("Your previous reply was empty or was cut off before the final answer. "
+            "Reason briefly, then finish with a final line of the form: ANSWER: <letter>"),
+}
 
 
-def run_cot(puzzle):
-    reply, truncated, tokens = chat([
-        {"role": "system", "content": COT_PROMPT},
+def run_baseline(method, puzzle):
+    """
+    Answer-only or chain-of-thought. If a reply is empty or cut off, the model is
+    asked again (up to MAX_ATTEMPTS), exactly like the clingo pipeline. This keeps
+    the comparison fair: every method gets the same chance to recover from truncation.
+
+    Returns a dict: pred, first_pred (answer from attempt 1 only), tokens, truncations.
+    """
+    prompt = ANSWER_ONLY_PROMPT if method == "answer_only" else COT_PROMPT
+    pattern = r"\b([A-G])\b" if method == "answer_only" else r"ANSWER:\s*\(?([A-G])"
+    messages = [
+        {"role": "system", "content": prompt},
         {"role": "user", "content": puzzle["text"]},
-    ])
-    match = re.search(r"ANSWER:\s*\(?([A-G])", reply)
-    return (match.group(1) if match else None), tokens, truncated
+    ]
+    out = {"pred": None, "first_pred": None, "tokens": 0, "truncations": 0}
+
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        reply, truncated, tokens = chat(messages)
+        out["tokens"] += tokens
+        if truncated:
+            out["truncations"] += 1
+            messages += [
+                {"role": "assistant", "content": reply or "(empty reply)"},
+                {"role": "user", "content": BASELINE_TRUNCATED_FEEDBACK[method]},
+            ]
+            continue
+        match = re.search(pattern, reply.strip() if method == "answer_only" else reply)
+        out["pred"] = match.group(1) if match else None
+        if attempt == 1:
+            out["first_pred"] = out["pred"]
+        break
+
+    return out
 
 
 def run_neurosymbolic(puzzle, verbose=False):
@@ -274,7 +304,8 @@ def main():
     puzzles = puzzles[args.skip:]
     if args.limit:
         puzzles = puzzles[:args.limit]
-    print(f"Running {len(puzzles)} puzzles with {MODEL} (skip={args.skip})\n")
+    print(f"Running {len(puzzles)} puzzles with {MODEL} (skip={args.skip})")
+    print("Legend: Y/n = correct/wrong, * = one truncated reply on that puzzle\n")
 
     methods = ["answer_only", "cot", "llm_clingo"]
     correct = defaultdict(lambda: defaultdict(int))   # correct[method][n_objects]
@@ -285,11 +316,12 @@ def main():
     retried = []   # puzzles where the first ASP attempt was not solved
     tokens = defaultdict(int)       # tokens[method] summed over puzzles
     truncations = defaultdict(int)  # truncations[method] = replies cut off or empty
+    first_correct = defaultdict(int)  # first_correct[method] = right on attempt 1, no retry needed
 
     for i, p in enumerate(puzzles, 1):
         try:
-            ao_pred, ao_tokens, ao_trunc = run_answer_only(p)
-            cot_pred, cot_tokens, cot_trunc = run_cot(p)
+            ao = run_baseline("answer_only", p)
+            cot = run_baseline("cot", p)
             ns_pred, history, ns_tokens = run_neurosymbolic(p, verbose=args.verbose)
         except RateLimitError as e:
             # Usually the daily token cap. Keep what we have instead of crashing.
@@ -298,13 +330,17 @@ def main():
             print(f"({str(e)[:200]})")
             break
 
-        preds = {"answer_only": ao_pred, "cot": cot_pred, "llm_clingo": ns_pred}
-        tokens["answer_only"] += ao_tokens
-        tokens["cot"] += cot_tokens
+        ns_first = ns_pred if history[0]["outcome"] == "solved" else None
+        ns_trunc = sum(h["outcome"] == "truncated" for h in history)
+        preds = {"answer_only": ao["pred"], "cot": cot["pred"], "llm_clingo": ns_pred}
+        firsts = {"answer_only": ao["first_pred"], "cot": cot["first_pred"], "llm_clingo": ns_first}
+        truncs = {"answer_only": ao["truncations"], "cot": cot["truncations"], "llm_clingo": ns_trunc}
+        tokens["answer_only"] += ao["tokens"]
+        tokens["cot"] += cot["tokens"]
         tokens["llm_clingo"] += ns_tokens
-        truncations["answer_only"] += ao_trunc
-        truncations["cot"] += cot_trunc
-        truncations["llm_clingo"] += sum(h["outcome"] == "truncated" for h in history)
+        for m in methods:
+            truncations[m] += truncs[m]
+            first_correct[m] += firsts[m] == p["answer"]
 
         total[p["n_objects"]] += 1
         for m in methods:
@@ -316,7 +352,8 @@ def main():
         elif len(history) > 1:
             retried.append((p, history))
 
-        marks = "  ".join(f"{m}={'Y' if preds[m] == p['answer'] else 'n'}" for m in methods)
+        # "*" after Y/n = one truncated reply for that method on this puzzle
+        marks = "  ".join(f"{m}={'Y' if preds[m] == p['answer'] else 'n'}{'*' * truncs[m]:<3}" for m in methods)
         path = " -> ".join(h["outcome"] for h in history)
         print(f"[{i:>3}/{len(puzzles)}] {p['id']:<24} {p['n_objects']} objects  {marks}  (clingo: {path})")
 
@@ -333,6 +370,12 @@ def main():
         print(f"{m:<14}{row}{overall:>10.0%}")
 
     n_done = sum(total.values())
+    print("\n=== First attempt vs with retries ===")
+    print("(first attempt = no retry of any kind; separates the solver's effect from the retry's)")
+    print(f"{'method':<14}{'first attempt':>16}{'with retries':>16}")
+    for m in methods:
+        print(f"{m:<14}{first_correct[m] / n_done:>16.0%}{sum(correct[m].values()) / n_done:>16.0%}")
+
     print("\n=== Cost ===")
     print(f"{'method':<14}{'avg tokens/puzzle':>20}{'truncated replies':>20}")
     for m in methods:
